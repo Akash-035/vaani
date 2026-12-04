@@ -1,40 +1,53 @@
-# Vaani
+# Vaani for Mac
 
-A private, native macOS push-to-talk typing assistant for Gujarati and English.
+Vaani is a native macOS dictation app for Gujarati, Hindi, and English. Hold a customizable shortcut, speak, and release to insert the transcript into the app you’re using. Gujlish and Hinglish output write Gujarati and Hindi in Latin script.
 
-## Run locally
+**[Live project site](https://vaani.akashlabs.in)** · **[Download the Mac beta](https://vaani.akashlabs.in/assets/Vaani-macOS-beta.zip)** · **[GitHub releases](https://github.com/Akash-035/vaani/releases)**
 
-Open [GujType.xcodeproj](GujType.xcodeproj) in Xcode and run the `GujType` scheme. This is the supported way to test permissions because it builds a macOS `.app` bundle with the required microphone usage description.
+![Vaani's live dictation overlay inserting Hindi and Latin-script text in TextEdit](docs/vaani-in-use.jpg)
 
-`swift build` remains useful for compile checks, but `swift run` is not a supported permission-flow test because SwiftPM runs a bare executable rather than the app bundle.
+*Captured from a working Mac demo in TextEdit.*
 
-For a compile-only check:
+## Try the Mac beta
+
+Requires **macOS 13 or later** on Apple silicon or Intel.
+
+1. Extract the ZIP in Finder and move **Vaani.app** to **Applications**. The build is ad hoc signed. If macOS asks for first-open approval, see [Apple’s instructions](https://support.apple.com/102445).
+2. In **Setup**, allow Microphone to record and Accessibility to insert text into other apps. If an old Vaani entry is already enabled but the new build shows it as ungranted, quit Vaani and replace the Accessibility entry with the copy in Applications.
+3. Test your microphone and choose your shortcut. The default is **Control + 0**. Select **Enable Cloud Dictation** to sign in when you want to try cloud transcription. You can explore the app without an account.
+4. Focus a text field, hold the shortcut, speak, and release. Enable **Live dictation** in Settings to preview words as you speak. In editors where Vaani can’t insert text, copy the finished result from recent dictations.
+
+## What’s under the hood
+
+| Layer | Implementation |
+| --- | --- |
+| macOS app | SwiftUI windows and menu bar, registered global shortcut, AVFoundation audio capture, and Accessibility text insertion |
+| Cloud dictation | Node.js API, REST for completed recordings, WebSockets for live PCM, and Sarvam Saaras v4 |
+| Accounts and usage | Salted scrypt password hashes, short-lived bearer sessions in macOS Keychain, and SQLite usage counters |
+| Deployment | Docker Compose on a Hostinger VPS behind an HTTPS reverse proxy. The [download page](https://vaani.akashlabs.in) is hosted separately. |
+
+Live dictation maintains confirmed phrases while partial text changes. When the focused field changes or does not support direct insertion, the preview remains available in Vaani. See [live dictation behavior and editor compatibility](LIVE_DICTATION.md).
+
+## Privacy
+
+Local dictation runs on the Mac with a separately installed engine and model. Cloud dictation sends audio through Vaani’s server to Sarvam. The backend keeps account credentials as salted password hashes and stores request metadata for usage and quotas. Recordings and transcripts are not written to server disk. Dictation history is stored on the Mac.
+
+## Build and test
+
+Open [GujType.xcodeproj](GujType.xcodeproj) in Xcode and run the **GujType** scheme. Use the resulting application bundle when testing macOS permissions.
 
 ```sh
-swift run
+swift test
+
+cd beta-server
+npm ci
+npm test
 ```
 
-On first run, click the menu-bar icon and choose **Allow Microphone** and **Allow Accessibility**. macOS opens System Settings for Accessibility; enable GujType there, return to the app, then use **Control + 0** (hold 0 and release it when finished). Accessibility is needed for global shortcuts and insertion into the currently focused app.
+The backend requires Node.js 24. See the [API and deployment guide](beta-server/README.md) for configuration. The [iOS prototype](Vaani-iOS/) is a separate project. The downloadable release is for macOS.
 
-## Add the local transcription engine
+### Add the local transcription engine
 
-`WhisperTranscriber` invokes a local `whisper.cpp` installation. Install `whisper-cpp` so `whisper-cli` is available at `/opt/homebrew/bin/whisper-cli`, then place a multilingual `ggml-small.bin` or (preferably) `ggml-medium.bin` model in `~/Library/Application Support/GujType/models/`. The app automatically prefers medium when both are present. The recorded CAF is converted locally to 16 kHz WAV and only local processes handle the audio.
+For Hindi, Hinglish, and English, install `whisper.cpp` and make `whisper-cli` available under `/opt/homebrew/bin` or `/usr/local/bin`. Place a multilingual `ggml-small.bin` or `ggml-medium.bin` model in `~/Library/Application Support/GujType/models/`. The app prefers the medium model when both are installed.
 
-The app target already includes `NSMicrophoneUsageDescription` in `Sources/GujType/Info.plist`.
-
-## Optional Sarvam transcription
-
-Settings now offers **Sarvam Saaras** as an optional provider. Save a Sarvam API key in the macOS Keychain, select the provider, and choose the desired format:
-
-- Gujarati sends `gu-IN` with `transcribe` mode.
-- Gujlish sends `gu-IN` with Saaras v4 `translit` mode, so the service returns Latin-script Gujarati directly.
-- Hindi sends `hi-IN` with `transcribe` mode.
-- Hinglish sends `hi-IN` with Saaras v4 `translit` mode, so the service returns Latin-script Hindi directly.
-- English fallback sends `en-IN` with `transcribe` mode.
-
-This mode uploads the completed recording (not live microphone audio) to Sarvam. Local mode remains the default and does not upload audio.
-English fallback always uses local Whisper, even if Sarvam is selected, so English dictation does not consume Sarvam credits.
-
-## Personal dictionary
-
-Settings includes a local personal dictionary for names, companies, and recurring jargon. When Sarvam is selected, GujType sends its built-in product terms plus up to 42 custom entries as Saaras v4 keyterms (the API maximum is 50 total). In local mode the dictionary remains stored on the Mac but cannot bias the installed offline engines yet.
+Gujarati and Gujlish use the separate IndicConformer runtime. They require `runtime/bin/python` with the helper’s Python dependencies and the `models/indicconformer-gu/model.int8.onnx` model under the same application-support directory. The [Gujarati helper](Sources/GujType/Resources/gujarati_asr.py) lists its imports and model inputs. Cloud dictation supports these modes without local models.

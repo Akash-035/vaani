@@ -1,25 +1,8 @@
 # Mac live dictation beta
 
-Enable Settings → Transcription provider → Vaani Cloud, then Live dictation.
-The existing beta session and endpoint are reused. Hold the normal dictation
-shortcut in an editable field, speak, and release to finalize. The default
-completed-recording path remains available by switching Live dictation off.
+In Setup or Settings, select **Enable Cloud Dictation** and sign in. In Settings, enable **Live dictation**. Hold your dictation shortcut in an editable field, speak, and release to finalize. You can switch Live dictation off to send completed recordings instead.
 
-## Deploy
-
-On the work account, in the existing checkout:
-
-```sh
-cd /Users/work/vaani-repo
-git pull --ff-only
-cd beta-server
-docker compose up -d --build
-```
-
-Build/run the Mac target in Xcode. Start testing in TextEdit with an empty
-selection. Accessibility and microphone permissions must be enabled for the
-app being run. Tailscale Serve continues proxying port 8080, including the
-new `/v1/realtime` WebSocket upgrade.
+The public Mac beta uses the account-based HTTPS API. See the [backend guide](beta-server/README.md) to run the service and proxy the `/v1/realtime` WebSocket route.
 
 ## Behavior and limits
 
@@ -51,7 +34,7 @@ pauses, and a 45-second utterance. Confirm words appear before release, earlier
 phrases remain, and release does not duplicate the result. Repeat in Notes,
 browser inputs, and messaging editors; record which allow direct insertion.
 Move the cursor, change apps, and type manually during speech: insertion must
-stop without deleting user text. Disconnect Tailscale: preview must survive and
+stop without deleting user text. Disconnect the network: preview must survive and
 a new dictation must be possible after reconnecting. Test silence and immediate
 shortcut release, plus session expiry. No language-quality claim is made from
 the mock integration tests.

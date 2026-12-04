@@ -1,4 +1,6 @@
-# Vaani closed-beta deployment plan
+# Historical Mac mini beta deployment plan
+
+This document records the original closed-beta design. The [current backend guide](beta-server/README.md) describes the deployed Mac beta.
 
 ## Decision record
 

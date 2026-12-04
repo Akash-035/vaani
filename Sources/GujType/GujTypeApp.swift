@@ -5,6 +5,12 @@ struct VaaniApp: App {
     @StateObject private var appState = AppState()
 
     var body: some Scene {
+        Window("Vaani", id: "settings") {
+            SettingsView()
+                .environmentObject(appState)
+        }
+        .defaultSize(width: 1060, height: 740)
+
         MenuBarExtra {
             MenuBarView()
                 .environmentObject(appState)
@@ -13,10 +19,5 @@ struct VaaniApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        WindowGroup("Vaani", id: "settings") {
-            SettingsView()
-                .environmentObject(appState)
-        }
-        .defaultSize(width: 1120, height: 760)
     }
 }

@@ -1,80 +1,167 @@
 import AppKit
+import Carbon
 
-struct Hotkey: Equatable, Hashable, Identifiable {
-    static let defaultShortcut = Hotkey(keyCode: 29, modifiers: [.control]) // Control–0 (ANSI keyboard layout)
-    static let known = [
-        defaultShortcut,
-        Hotkey(keyCode: 29, modifiers: [.control, .option]),
-        Hotkey(keyCode: 49, modifiers: [.control, .option])
-    ]
+struct Hotkey: Equatable {
+    static let defaultShortcut = Hotkey(keyCode: 29, modifiers: [.control], keyName: "0")
+    static let supportedModifiers: NSEvent.ModifierFlags = [.control, .option, .shift, .command]
+    static let requiredModifiers: NSEvent.ModifierFlags = [.control, .option, .command]
+
     let keyCode: UInt16
     let modifiers: NSEvent.ModifierFlags
-    var identifier: String { "\(keyCode):\(modifiers.rawValue)" }
-    var id: String { identifier }
-    func hash(into hasher: inout Hasher) {
-        hasher.combine(keyCode)
-        hasher.combine(modifiers.rawValue)
+    let keyName: String
+
+    var identifier: String { "\(keyCode):\(modifiers.rawValue):\(keyName)" }
+
+    init(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, keyName: String) {
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+        self.keyName = keyName
     }
+
+    init?(identifier: String) {
+        let fields = identifier.split(separator: ":", maxSplits: 2)
+        guard fields.count >= 2, let keyCode = UInt16(fields[0]), let flags = UInt(fields[1]) else { return nil }
+        let modifiers = NSEvent.ModifierFlags(rawValue: flags)
+        guard modifiers.subtracting(Self.supportedModifiers).isEmpty,
+              !modifiers.intersection(Self.requiredModifiers).isEmpty else { return nil }
+        let keyName = fields.count == 3 ? String(fields[2]) : Self.specialKeyName(keyCode)
+        guard let keyName, !keyName.isEmpty else { return nil }
+        self.init(keyCode: keyCode, modifiers: modifiers, keyName: keyName)
+    }
+
+    init?(event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection(Self.supportedModifiers)
+        guard !modifiers.intersection(Self.requiredModifiers).isEmpty else { return nil }
+        let characters = event.charactersIgnoringModifiers?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let keyName = Self.specialKeyName(event.keyCode) ?? characters.uppercased()
+        guard !keyName.isEmpty,
+              !keyName.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return nil }
+        self.init(keyCode: event.keyCode, modifiers: modifiers, keyName: keyName)
+    }
+
+    private static func specialKeyName(_ keyCode: UInt16) -> String? {
+        switch keyCode {
+        case 29: "0"
+        case 36: "Return"
+        case 48: "Tab"
+        case 49: "Space"
+        case 51: "Delete"
+        case 53: "Escape"
+        case 123: "←"
+        case 124: "→"
+        case 125: "↓"
+        case 126: "↑"
+        default: nil
+        }
+    }
+
     var displayName: String {
-        let pieces: [(NSEvent.ModifierFlags, String)] = [(.control, "⌃"), (.option, "⌥"), (.shift, "⇧"), (.command, "⌘")]
-        let keyName = keyCode == 29 ? "0" : "Space"
-        return pieces.filter { modifiers.contains($0.0) }.map { $0.1 }.joined() + " " + keyName
+        let symbols: [(NSEvent.ModifierFlags, String)] = [
+            (.control, "⌃"), (.option, "⌥"), (.shift, "⇧"), (.command, "⌘")
+        ]
+        return symbols.filter { modifiers.contains($0.0) }.map(\.1).joined() + " " + keyName
+    }
+
+    var carbonModifiers: UInt32 {
+        let flags: [(NSEvent.ModifierFlags, Int)] = [
+            (.control, controlKey), (.option, optionKey), (.shift, shiftKey), (.command, cmdKey)
+        ]
+        return flags.reduce(0) { result, flag in
+            modifiers.contains(flag.0) ? result | UInt32(flag.1) : result
+        }
     }
 }
 
-/// Passive global monitor: it never steals keystrokes from the focused app.
+/// Register only the chosen combination so the focused app never receives its keypress.
 final class HotkeyMonitor {
-    private let shortcut: Hotkey
+    private static let signature: OSType = 0x5661616E // Vaan
     private let onPress: () -> Void
     private let onRelease: () -> Void
-    private var downMonitor: Any?
-    private var upMonitor: Any?
+    private var registration: EventHotKeyRef?
+    private var handler: EventHandlerRef?
     private var isHeld = false
-    private var localMonitor: Any?
-    private var flagsMonitor: Any?
+    private var shortcut: Hotkey?
     private var releaseTimer: Timer?
 
-    init(shortcut: Hotkey, onPress: @escaping () -> Void, onRelease: @escaping () -> Void) {
-        self.shortcut = shortcut; self.onPress = onPress; self.onRelease = onRelease
+    init(onPress: @escaping () -> Void, onRelease: @escaping () -> Void) {
+        self.onPress = onPress
+        self.onRelease = onRelease
     }
-    func start() {
+
+    func start(_ shortcut: Hotkey) -> OSStatus {
         stop()
-        downMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] in self?.handleDown($0) }
-        upMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyUp) { [weak self] in self?.handleUp($0) }
-        // Global monitors never receive events delivered to our own application.
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
-            if event.type == .keyDown { self?.handleDown(event) }
-            else if event.type == .keyUp { self?.handleUp(event) }
-            else { self?.handleFlags(event) }
-            return event
+        let target = GetApplicationEventTarget()
+        let eventTypes = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
+        ]
+        let handlerStatus = InstallEventHandler(target, { _, event, context in
+            guard let event, let context else { return OSStatus(eventNotHandledErr) }
+            return Unmanaged<HotkeyMonitor>.fromOpaque(context).takeUnretainedValue().handle(event)
+        }, eventTypes.count, eventTypes, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        guard handlerStatus == noErr else { return handlerStatus }
+
+        let identifier = EventHotKeyID(signature: Self.signature, id: 1)
+        let result = RegisterEventHotKey(UInt32(shortcut.keyCode), shortcut.carbonModifiers, identifier,
+                                        target, UInt32(kEventHotKeyExclusive), &registration)
+        if result == noErr {
+            self.shortcut = shortcut
+        } else {
+            stop()
         }
-        flagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] in self?.handleFlags($0) }
-        // Recover a missed release across app/Space switches without trapping the
-        // monitor in isHeld forever. Consult physical state, not synthetic events.
+        return result
+    }
+
+    func stop() {
+        if let registration { UnregisterEventHotKey(registration) }
+        if let handler { RemoveEventHandler(handler) }
+        registration = nil
+        handler = nil
+        shortcut = nil
+        release()
+    }
+
+    deinit { stop() }
+
+    private func handle(_ event: EventRef) -> OSStatus {
+        var identifier = EventHotKeyID()
+        let result = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                       nil, MemoryLayout<EventHotKeyID>.size, nil, &identifier)
+        guard result == noErr, identifier.signature == Self.signature, identifier.id == 1 else {
+            return OSStatus(eventNotHandledErr)
+        }
+        if GetEventKind(event) == UInt32(kEventHotKeyPressed) {
+            press()
+        } else {
+            release()
+        }
+        return noErr
+    }
+
+    func press() {
+        guard !isHeld else { return }
+        isHeld = true
+        onPress()
+        guard let shortcut else { return }
         let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
-            guard let self, self.isHeld else { return }
-            if !CGEventSource.keyState(.combinedSessionState, key: self.shortcut.keyCode) { self.release() }
+            let keyIsDown = CGEventSource.keyState(.combinedSessionState, key: shortcut.keyCode)
+            let flags = CGEventSource.flagsState(.combinedSessionState)
+            let modifiersAreDown = NSEvent.ModifierFlags(rawValue: UInt(flags.rawValue)).contains(shortcut.modifiers)
+            self?.checkHeldState(keyIsDown && modifiersAreDown)
         }
         RunLoop.main.add(timer, forMode: .common)
         releaseTimer = timer
     }
-    func stop() {
-        if let downMonitor { NSEvent.removeMonitor(downMonitor) }
-        if let upMonitor { NSEvent.removeMonitor(upMonitor) }
-        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
-        if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor) }
-        releaseTimer?.invalidate(); releaseTimer = nil
-        localMonitor = nil; flagsMonitor = nil
-        downMonitor = nil; upMonitor = nil; isHeld = false
+
+    func checkHeldState(_ stillHeld: Bool) {
+        if !stillHeld { release() }
     }
-    deinit { stop() }
-    private func matches(_ event: NSEvent) -> Bool {
-        event.keyCode == shortcut.keyCode && event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(shortcut.modifiers)
+
+    func release() {
+        releaseTimer?.invalidate()
+        releaseTimer = nil
+        guard isHeld else { return }
+        isHeld = false
+        onRelease()
     }
-    func handleDown(_ event: NSEvent) { guard !event.isARepeat, matches(event), !isHeld else { return }; isHeld = true; onPress() }
-    func handleUp(_ event: NSEvent) { guard event.keyCode == shortcut.keyCode else { return }; release() }
-    func handleFlags(_ event: NSEvent) {
-        if !event.modifierFlags.contains(shortcut.modifiers) { release() }
-    }
-    private func release() { guard isHeld else { return }; isHeld = false; onRelease() }
 }

@@ -4,19 +4,28 @@ import { randomUUID } from 'node:crypto';
 // Audio/transcripts stay in memory. Each admitted stream consumes a beta quota
 // slot, including failed streams, to bound provider spend independently of REST.
 export function attachRealtime(server, { subjectFrom, limited, countToday, dailyLimit, record, sarvamKey, allowedModes,
+  reserveCloudRequest = () => true,
   providerURL = 'wss://api.sarvam.ai/speech-to-text-realtime/ws' }) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 6400, perMessageDeflate: false });
   const active = new Set();
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url, 'http://localhost');
     const subject = subjectFrom(req);
-    const reject = status => socket.end(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-    if (url.pathname !== '/v1/realtime') return reject(404);
-    if (!subject) return reject(401);
+    const reject = (status, code) => {
+      const requestId = randomUUID();
+      console.log(JSON.stringify({ requestId, event: 'realtime_rejected', status, code }));
+      socket.end(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\nX-Request-ID: ${requestId}\r\nX-Vaani-Error: ${code}\r\nContent-Length: 0\r\n\r\n`);
+    };
+    if (url.pathname !== '/v1/realtime') return reject(404, 'route_not_found');
+    if (!subject) return reject(401, 'unauthorized');
     const config = allowedModes.get(url.searchParams.get('mode'));
-    if (!config) return reject(400);
-    if (!sarvamKey) return reject(503);
-    if (active.has(subject) || active.size >= 8 || limited(subject) || countToday(subject) >= dailyLimit) return reject(429);
+    if (!config) return reject(400, 'invalid_mode');
+    if (!sarvamKey) return reject(503, 'provider_unconfigured');
+    if (active.has(subject)) return reject(429, 'session_active');
+    if (active.size >= 8) return reject(429, 'server_capacity');
+    if (limited(subject)) return reject(429, 'rate_limited');
+    if (countToday(subject) >= dailyLimit) return reject(429, 'daily_quota_exhausted');
+    if (!reserveCloudRequest()) return reject(429, 'cloud_daily_limit');
     wss.handleUpgrade(req, socket, head, client => {
       active.add(subject);
       const id = randomUUID();

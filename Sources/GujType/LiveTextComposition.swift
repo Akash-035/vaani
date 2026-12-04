@@ -1,5 +1,59 @@
 import ApplicationServices
 import Foundation
+import AppKit
+
+/// A final-only fallback for editors that expose a readable selection but don't
+/// support AXSelectedText writes. Never paste into a different or edited field.
+final class LiveInsertionTarget {
+    private let element: AXUIElement
+    let processID: pid_t
+    private let value: String?
+    private let location: Int?
+    private var edited = false
+    private var monitor: Any?
+    var prefersPaste: Bool {
+        NSRunningApplication(processIdentifier: processID)?.bundleIdentifier == "net.whatsapp.WhatsApp"
+    }
+
+    private init(element: AXUIElement, processID: pid_t, value: String?, location: Int?) {
+        self.element = element; self.processID = processID; self.value = value; self.location = location
+        // When an editor cannot expose its selection, cancel insertion if the user
+        // types or clicks elsewhere. Shortcut repeats and releases are not edits.
+        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+            if event.type != .keyDown || !event.isARepeat { self?.edited = true }
+        }
+    }
+    deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
+
+    static func capture() -> LiveInsertionTarget? {
+        guard AXIsProcessTrusted() else { return nil }
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+        let element = focused as! AXUIElement
+        var subrole: CFTypeRef?, value: CFTypeRef?, selection: CFTypeRef?, role: CFTypeRef?
+        AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+        AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)
+        var range = CFRange()
+        guard subrole as? String != "AXSecureTextField",
+              ["AXTextField", "AXTextArea", "AXComboBox"].contains(role as? String ?? "") else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value)
+        AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &selection)
+        let hasRange = selection.map { CFGetTypeID($0) == AXValueGetTypeID() && AXValueGetValue($0 as! AXValue, .cfRange, &range) } == true
+        if hasRange && (range.length != 0 || range.location < 0) { return nil }
+        return LiveInsertionTarget(element: element, processID: pid, value: value as? String, location: hasRange ? range.location : nil)
+    }
+
+    var isUnchanged: Bool {
+        guard !edited, let current = Self.capture() else { return false }
+        return processID == current.processID && CFEqual(element, current.element)
+            && (value == nil || value == current.value)
+            && (location == nil || location == current.location)
+    }
+}
 
 /// Diff on extended grapheme clusters, then translate to Accessibility's UTF-16
 /// coordinates. Never split a vowel sign, combining mark, surrogate pair or emoji.
@@ -60,6 +114,7 @@ final class LiveTextComposition {
     private var valid = true
     private var composedText = ""
     private var protectedUTF16Length = 0
+    private(set) var hasWrittenText = false
 
     private init(element: AXUIElement, insertionStart: Int, value: String) {
         self.element = element
@@ -128,14 +183,20 @@ final class LiveTextComposition {
                   AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, rangeValue) == .success else { valid = false; return false }
         }
         guard AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, edit.replacement as CFTypeRef) == .success else { valid = false; return false }
+        hasWrittenText = true
         expectedValue = (expectedValue as NSString).replacingCharacters(in: NSRange(location: range.location, length: range.length), with: edit.replacement)
         composedText = text
         composedUTF16Length = text.utf16.count
         protectedUTF16Length = committedUTF16Length
         var caret = CFRange(location: insertionStart + composedUTF16Length, length: 0)
-        // Appending already places the caret at the end. Avoid a redundant AX
-        // selection update; it can cause extra scrolling and visible flashing.
-        if !appending {
+        // Some editors leave AXSelectedText selected after a successful write.
+        // Normalize only when needed; otherwise the next partial rejects its own edit.
+        var actualSelection: CFTypeRef?
+        var actualRange = CFRange()
+        let caretAlreadyCorrect = AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &actualSelection) == .success
+            && actualSelection.map { CFGetTypeID($0) == AXValueGetTypeID() && AXValueGetValue($0 as! AXValue, .cfRange, &actualRange) } == true
+            && actualRange.location == caret.location && actualRange.length == 0
+        if !caretAlreadyCorrect {
             guard let caretValue = AXValueCreate(.cfRange, &caret),
                   AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, caretValue) == .success else { valid = false; return false }
         }

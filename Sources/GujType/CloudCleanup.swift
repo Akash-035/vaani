@@ -91,4 +91,12 @@ enum KeychainStore {
         guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw CloudCleanupError.service("Keychain write failed") }
         lock.lock(); memoryCache["\(service)|\(account)"] = value; lock.unlock()
     }
+
+    static func delete(service: String, account: String) {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+        SecItemDelete(query as CFDictionary)
+        lock.lock()
+        memoryCache.removeValue(forKey: "\(service)|\(account)")
+        lock.unlock()
+    }
 }

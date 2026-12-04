@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Combine
 
 /// Non-activating dictation surface that grows upward, leaving the focused field visible.
 final class LiveOverlayController {
@@ -59,8 +60,6 @@ private struct LiveOverlayView: View {
     @State private var expanded = false
     @State private var ringProgress: CGFloat = 0
     @State private var cursorVisible = false
-    @State private var transcriptVersion = 0
-    @State private var displayedTranscript = ""
 
     private var isLiveText: Bool { !app.liveTranscript.isEmpty }
     private var isListening: Bool { app.isRecording && !isLiveText }
@@ -93,14 +92,8 @@ private struct LiveOverlayView: View {
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .shadow(color: .black.opacity(0.20), radius: 26, y: 12)
         .onAppear {
-            displayedTranscript = transcript
             withAnimation(.easeOut(duration: 0.72)) { ringProgress = 1 }
             withAnimation(.easeInOut(duration: 0.72).repeatForever(autoreverses: true)) { cursorVisible = true }
-        }
-        .onChange(of: app.liveTranscript) { next in
-            guard !next.isEmpty else { return }
-            displayedTranscript = next
-            transcriptVersion &+= 1
         }
         .onChange(of: app.isProcessing) { _ in
             if !app.isProcessing && !isLiveText { setPanelExpanded(false) }
@@ -115,15 +108,27 @@ private struct LiveOverlayView: View {
                     .font(.system(size: 10, weight: .bold, design: .rounded))
                     .tracking(1.25)
                     .foregroundStyle(Color.blue.opacity(0.88))
-                Text(compactTranscript)
+                if app.isRecording {
+                    HStack(spacing: 8) {
+                        ProgressView(value: app.microphoneLevel).tint(.blue).frame(width: 65)
+                        Text(app.microphoneName).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                    }.accessibilityLabel("Microphone input level")
+                }
+                if let notice = app.liveInsertionNotice {
+                    Text(notice).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                PacedTranscript(text: compactTranscript)
                     .font(.system(size: 16, weight: .medium, design: .rounded))
                     .foregroundStyle(Color(red: 0.10, green: 0.14, blue: 0.20))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
-                    .id(transcriptVersion)
-                    .transition(.opacity.combined(with: .blurReplace))
             }
             Spacer(minLength: 8)
+            if !app.isRecording {
+                Button { app.dismissDictationOverlay() } label: {
+                    Image(systemName: "xmark").frame(width: 30, height: 30)
+                }.buttonStyle(.plain).help("Dismiss dictation bar")
+            }
             if canExpand {
                 Button { setPanelExpanded(!expanded) } label: {
                     Image(systemName: expanded ? "chevron.down" : "chevron.up")
@@ -164,13 +169,10 @@ private struct LiveOverlayView: View {
             }
             ScrollView {
                 HStack(alignment: .lastTextBaseline, spacing: 2) {
-                    Text(transcript)
+                    PacedTranscript(text: transcript)
                         .font(.system(size: 19, weight: .regular, design: .rounded))
                         .foregroundStyle(Color(red: 0.08, green: 0.12, blue: 0.18))
                         .lineSpacing(5)
-                        .textSelection(.enabled)
-                        .id(transcriptVersion)
-                        .transition(.opacity.combined(with: .blurReplace))
                     if app.isRecording && isLiveText {
                         Capsule()
                             .fill(Color.blue)
@@ -238,14 +240,31 @@ private struct DictationOrb: View {
     }
 }
 
-private extension AnyTransition {
-    static var blurReplace: AnyTransition {
-        .modifier(active: SoftBlur(opacity: 0, radius: 5), identity: SoftBlur(opacity: 1, radius: 0))
-    }
-}
+/// Keep a stable text view and sample provider bursts, instead of destroying and
+/// recreating the paragraph for every token. This never delays editor insertion.
+private struct PacedTranscript: View {
+    let text: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var displayed = ""
+    @State private var soft = false
+    @State private var reveal: Task<Void, Never>?
+    @State private var tick = Timer.publish(every: 0.20, on: .main, in: .common).autoconnect()
 
-private struct SoftBlur: ViewModifier {
-    let opacity: Double
-    let radius: CGFloat
-    func body(content: Content) -> some View { content.opacity(opacity).blur(radius: radius) }
+    var body: some View {
+        Text(displayed)
+            .blur(radius: soft ? 0.8 : 0)
+            .opacity(soft ? 0.92 : 1)
+            .onAppear { displayed = text }
+            .onReceive(tick) { _ in
+                guard displayed != text else { return }
+                reveal?.cancel()
+                displayed = text
+                soft = !reduceMotion
+                reveal = Task { @MainActor in
+                    do { try await Task.sleep(nanoseconds: 20_000_000) } catch { return }
+                    withAnimation(.easeOut(duration: 0.16)) { soft = false }
+                }
+            }
+            .onDisappear { reveal?.cancel() }
+    }
 }

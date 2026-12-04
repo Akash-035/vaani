@@ -1,34 +1,42 @@
-# Vaani beta API
+# Vaani Cloud beta API
 
-This is the temporary, invite-only backend for the Mac mini beta. It owns the Sarvam key and never writes raw audio to disk. It accepts a short-lived beta session token, enforces an in-memory per-minute limit plus a SQLite daily quota, and records only successful request metadata.
+The Mac beta uses username/password accounts and short-lived bearer sessions. The API keeps provider credentials server-side, applies rate and daily quotas, and stores account and request metadata in SQLite. Audio and transcripts are handled in memory.
 
-## Before first start
+## Run
 
-1. Copy `.env.example` to `.env` on the Mac mini; `.env` must never be committed or copied to a client.
-2. Generate the session secret: `openssl rand -hex 32`.
-3. Create each beta invite code offline. Put its keyed hash in `BETA_INVITE_HASHES` using this exact command, so the server can verify it: `node -e "const c=require('crypto'); console.log(c.createHmac('sha256', process.env.SESSION_SIGNING_SECRET).update(process.argv[1]).digest('hex'))" 'INVITE-CODE'`.
-4. Set a dedicated, spending-capped `SARVAM_API_KEY`.
-5. Start only after reviewing `compose.yaml`: `docker compose up -d --build`.
-
-The API is intentionally bound to `127.0.0.1:8080`. Do not publish the Docker port or router-port-forward it.
-
-## Tailscale
-
-Use `tailscale serve` while only developers are testing. For external TestFlight users, expose only this listener with `tailscale funnel 8080` after enabling Funnel for the specific Mac mini in the tailnet policy. Funnel is public: authentication and quotas remain mandatory.
+1. Copy `.env.example` to an untracked `.env`. Generate the session secret with `openssl rand -hex 32` and configure a dedicated `SARVAM_API_KEY`.
+2. Run `docker compose up -d --build`. The API is published only on `127.0.0.1:8080`.
+3. Verify `GET /healthz` locally. Use an HTTPS reverse proxy for external access and enable WebSocket upgrades on `/v1/realtime`. The public Mac beta runs behind Caddy on a single Hostinger VPS.
 
 ## API contract
 
-`POST /v1/beta/session` accepts `{ "inviteCode": "..." }` and returns a 12-hour bearer token. This is beta-only authentication. Replace it with server-verified Sign in with Apple and App Attest before a public launch.
+| Route | Purpose |
+| --- | --- |
+| `GET /healthz` | Service health |
+| `POST /v1/accounts` | Create an account and return a bearer token |
+| `POST /v1/auth/session` | Sign in and return a bearer token |
+| `GET /v1/usage` | Return the signed-in account’s daily UTC usage |
+| `POST /v1/transcriptions?mode=gujarati` | Authenticated multipart WAV upload using the `file` field |
+| `GET /v1/realtime?mode=gujarati` | Authenticated WebSocket upgrade for live dictation |
+| `POST /v1/beta/session` | Legacy iOS invite exchange, available only when invite hashes are configured |
 
-`POST /v1/transcriptions?mode=gujarati` accepts a PCM WAV `file` in `multipart/form-data`; it requires the bearer token. Valid modes are `gujarati`, `gujlish`, `hindi`, `hinglish`, and `english`. The beta enforces its 10 MiB payload cap; decoded-duration enforcement is a production-launch requirement.
+The supported modes are `gujarati`, `gujlish`, `hindi`, `hinglish`, and `english`. The service is a single-instance portfolio beta with limited capacity. The REST route enforces a payload-size limit.
 
-## Operations
+Back up the Compose data volume with restricted access. It contains account and usage data. Rotating the session signing secret invalidates existing sessions.
 
-- `GET /healthz` is safe for a local health check.
-- Back up the `vaani_beta_data` Docker volume encrypted; it contains usage metadata, not audio.
-- Rotate `SESSION_SIGNING_SECRET` to invalidate all sessions and rotate provider keys if a secret is suspected exposed.
-- Stop public ingress immediately with `tailscale funnel reset`; do not stop Docker before collecting the minimal error details needed for diagnosis.
+## Mac account access and usage
 
-## Explicit beta limitations
+The Mac client uses `POST /v1/accounts` to create a username/password account, `POST /v1/auth/session` to sign in, and authenticated `GET /v1/usage` to fetch its own UTC daily usage. Serve these routes over HTTPS. The database stores salted scrypt password hashes. The iOS beta session endpoint continues to work for configured legacy invites.
 
-The beta token is an invite-only guard, not a customer identity. It does not replace Sign in with Apple, App Attest, durable distributed rate limiting, a managed database, or high availability. Those are launch blockers when moving from the Mac mini to a VPS.
+`DAILY_TRANSCRIPT_LIMIT` is the per-account daily quota. `CLOUD_DAILY_REQUEST_LIMIT` caps REST submissions and live connections across all accounts, including failed upstream attempts. The app dashboard reports counted requests, and the operator can check aggregate usage on the VPS:
+
+```sh
+docker compose exec -T api node --input-type=module -e '
+import { DatabaseSync } from "node:sqlite";
+const db = new DatabaseSync("/var/lib/vaani/vaani-beta.sqlite", { readOnly: true });
+console.log(JSON.stringify({
+  accounts: db.prepare("SELECT count(*) AS total FROM accounts").get().total,
+  dailyRequests: db.prepare("SELECT day, count FROM daily_cloud_requests ORDER BY day DESC LIMIT 14").all()
+}, null, 2));
+'
+```

@@ -1,4 +1,23 @@
 import Foundation
+import OSLog
+
+enum LiveConnectionError {
+    static func message(status: Int?, underlying: Error) -> String {
+        switch status {
+        case 401: return "Live connection rejected (HTTP 401): your beta session expired. Reconnect in Settings."
+        case 429: return "Live connection rejected (HTTP 429): daily quota, request limit, or another active dictation. Release the shortcut; check server logs before retrying."
+        case 404: return "Live connection rejected (HTTP 404): the server or proxy does not expose the realtime route."
+        case 502, 503: return "Live connection unavailable (HTTP \(status!)): check the beta server and transcription provider."
+        case let code? where code != 101: return "Live connection rejected (HTTP \(code)). Check the beta server logs."
+        default:
+            let error = underlying as NSError
+            if error.domain == NSURLErrorDomain && error.code == NSURLErrorBadServerResponse {
+                return "WebSocket handshake rejected; macOS did not expose the HTTP status. Check beta-server logs. This is a connection failure, not a speech-detection result."
+            }
+            return "Live connection failed: \(underlying.localizedDescription)"
+        }
+    }
+}
 
 /// The historical name is retained for project compatibility. The server owns provider credentials.
 @MainActor
@@ -25,11 +44,10 @@ final class LiveSarvamStreaming {
     }
 
     func start(outputMode: OutputMode, endpoint: String) throws {
-        guard var url = URLComponents(string: endpoint.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = url.scheme, ["http", "https"].contains(scheme), url.host != nil else {
+        guard var url = VaaniBetaTranscriber.normalizedURL(endpoint).flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) }) else {
             throw VaaniBetaError.invalidEndpoint
         }
-        guard let token = KeychainStore.read(service: "GujType", account: "vaani-beta-access-token") else {
+        guard let token = VaaniBetaTranscriber.accessToken(endpoint: endpoint) else {
             throw VaaniBetaError.missingSession
         }
         let mode: String
@@ -40,7 +58,7 @@ final class LiveSarvamStreaming {
         case .hinglish: mode = "hinglish"
         case .english: mode = "english"
         }
-        url.scheme = scheme == "https" ? "wss" : "ws"
+        url.scheme = "wss"
         let prefix = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         url.path = "/" + (prefix.isEmpty ? "" : prefix + "/") + "v1/realtime"
         url.queryItems = [.init(name: "mode", value: mode)]
@@ -121,9 +139,10 @@ final class LiveSarvamStreaming {
                 }
             } catch {
                 if !Task.isCancelled {
-                    if let response = socket.response as? HTTPURLResponse, response.statusCode != 101 {
-                        fail(VaaniBetaError.service(status: response.statusCode, message: ""))
-                    } else { fail(error) }
+                    let status = (socket.response as? HTTPURLResponse)?.statusCode
+                    let message = LiveConnectionError.message(status: status, underlying: error)
+                    Logger(subsystem: "Vaani", category: "Realtime").error("\(message, privacy: .public)")
+                    fail(SarvamError.service(message))
                 }
                 return
             }

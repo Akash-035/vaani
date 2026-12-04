@@ -2,6 +2,34 @@ import AppKit
 import ApplicationServices
 
 final class FocusedTextInserter {
+    /// Plain-text paste works with editors that don't implement AXSelectedText.
+    /// Never send Return: a messaging app must leave the result as an unsent draft.
+    func paste(_ text: String, into target: LiveInsertionTarget) -> Bool {
+        guard !text.isEmpty, target.isUnchanged, AXIsProcessTrusted(),
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) else { return false }
+        let pasteboard = NSPasteboard.general
+        let previous = pasteboard.pasteboardItems?.map { item in
+            item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
+        } ?? []
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        let ourChange = pasteboard.changeCount
+        down.flags = .maskCommand; up.flags = .maskCommand
+        down.postToPid(target.processID); up.postToPid(target.processID)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            guard pasteboard.changeCount == ourChange else { return }
+            let restored = previous.map { entries in
+                let item = NSPasteboardItem()
+                for (type, data) in entries { item.setData(data, forType: type) }
+                return item
+            }
+            pasteboard.clearContents()
+            pasteboard.writeObjects(restored)
+        }
+        return true
+    }
+
     func insert(_ text: String) -> String {
         let source = CGEventSource(stateID: .combinedSessionState)
         if AXIsProcessTrusted(), let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
