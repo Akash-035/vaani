@@ -4,9 +4,9 @@ Vaani is a native macOS dictation app for Gujarati, Hindi, and English. Hold a c
 
 **[Live project site](https://vaani.akashlabs.in)** · **[Download the Mac beta](https://vaani.akashlabs.in/assets/Vaani-macOS-beta.zip)** · **[GitHub releases](https://github.com/Akash-035/vaani/releases)**
 
-![Vaani's live dictation overlay inserting Hindi and Latin-script text in TextEdit](docs/vaani-in-use.jpg)
+![Vaani’s Finished overlay and corrected Hindi and Hinglish paragraphs in TextEdit](docs/vaani-finished-dictation.jpg)
 
-*Captured from a working Mac demo in TextEdit.*
+*Captured after Vaani finished transcribing and corrected the draft in TextEdit.*
 
 ## Try the Mac beta
 
